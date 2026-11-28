@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+# Noita checkpoints. Invoked as noita-save, noita-load [id] or noita-list.
+# Noita only writes player.xml / world_state.xml on Save & Quit, so a copy
+# taken while the game runs holds old player data next to a newer world.
+set -euo pipefail
+
+NOLLA="${NOITA_NOLLA_DIR:-$HOME/.local/share/Steam/steamapps/compatdata/881100/pfx/drive_c/users/steamuser/AppData/LocalLow/Nolla_Games_Noita}"
+SAVE="$NOLLA/save00"
+CKPT="${NOITA_CKPT_DIR:-$HOME/noita-checkpoints}"
+PROC_PATTERN="${NOITA_PROC_PATTERN:-noita(_dev)?\.exe}"
+
+die() { printf 'FAILED: %s\n' "$*" >&2; exit 1; }
+note() { printf '%s\n' "$*"; }
+
+game_running() { pgrep -f -i "$PROC_PATTERN" >/dev/null 2>&1; }
+
+require_game_closed() {
+    if game_running; then
+        die "Noita is running. In the game choose Save & Quit, wait for it to close, then run this again."
+    fi
+}
+
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+
+# Prints one line of key=value pairs for a save dir; exits non-zero if the
+# player or world state is unreadable or the character is dead.
+meta() {
+    python3 -I - "$1" <<'PY'
+import sys, os, glob
+import xml.etree.ElementTree as ET
+d = sys.argv[1]
+def fail(msg):
+    print(msg, file=sys.stderr); sys.exit(1)
+try:
+    p = ET.parse(os.path.join(d, 'player.xml')).getroot()
+except Exception as e:
+    fail(f"player.xml unreadable: {e}")
+try:
+    w = ET.parse(os.path.join(d, 'world_state.xml')).getroot()
+except Exception as e:
+    fail(f"world_state.xml unreadable: {e}")
+t = p.find('_Transform'); dm = p.find('DamageModelComponent'); wa = p.find('WalletComponent')
+c = w.find('WorldStateComponent')
+if t is None or dm is None: fail("player.xml has no position or health data")
+if c is None: fail("world_state.xml has no WorldStateComponent")
+hp = float(dm.get('hp')) * 25; mhp = float(dm.get('max_hp')) * 25
+if hp <= 0: fail("character in player.xml is dead (hp <= 0)")
+lg = c.find('lua_globals')
+g = {e.get('key'): e.get('value') for e in (lg if lg is not None else [])}
+perks = sum(int(v) for k, v in g.items() if k.startswith('PERK_PICKED_') and k.endswith('_PICKUP_COUNT'))
+wands = sum(1 for e in p.iter('Entity') if 'wand' in e.get('tags', '').split(','))
+play = '?'
+sess = (c.get('session_stat_file') or '').split('/')[-1]
+sf = os.path.join(d, 'stats', 'sessions', sess + '_stats.xml')
+if sess and os.path.exists(sf):
+    try:
+        r = ET.parse(sf).getroot(); s = r.find('stats')
+        play = (s if s is not None else r).get('playtime_str', '?')
+    except Exception:
+        pass
+print(f"hp={hp:.0f}/{mhp:.0f} depth={float(t.get('position.y')):.0f} x={float(t.get('position.x')):.0f} "
+      f"gold={wa.get('money') if wa is not None else '?'} hm={g.get('HOLY_MOUNTAIN_VISITS', '0')} "
+      f"perks={perks} wands={wands} playtime={play}")
+PY
+}
+
+# A clean Save & Quit rewrites player.xml last. If anything under world/ is
+# newer, or the crash marker exists, the game did not flush this state.
+check_flushed() {
+    local d="$1" p w newest
+    [ -f "$d/player.xml" ] || die "no player.xml in $d. Either the run ended in death (Noita deletes it) or no run was saved. Nothing to checkpoint."
+    [ -f "$d/world_state.xml" ] || die "no world_state.xml in $d."
+    [ -d "$d/world" ] || die "no world/ directory in $d."
+    [ -e "$d/world/.autosave" ] && die "world/.autosave crash marker present: the game did not exit cleanly. Start Noita, load the run, Save & Quit, then retry."
+    p=$(stat -c %Y "$d/player.xml"); w=$(stat -c %Y "$d/world_state.xml")
+    newest=$(find "$d/world" -type f -printf '%T@\n' | sort -n | tail -1 | cut -d. -f1)
+    [ -n "$newest" ] || die "world/ is empty."
+    [ -f "$d/world/world_pixel_scenes.bin" ] && [ -f "$d/world/.stream_info" ] || die "world/ is missing world_pixel_scenes.bin or .stream_info."
+    if [ $((newest - p)) -gt 2 ] || [ $((w - p)) -gt 2 ] || [ $((p - w)) -gt 2 ]; then
+        die "player.xml ($(date -d "@$p" +%T)) is older than the world data ($(date -d "@$newest" +%T)). The game has not flushed this run: use Save & Quit in Noita, then retry. Nothing was saved."
+    fi
+}
+
+verify_manifest() { ( cd "$1/save00" && sha256sum --quiet -c ../MANIFEST.sha256 >/dev/null 2>&1 ); }
+
+checkpoints() { find "$CKPT" -mindepth 1 -maxdepth 1 -type d -name '20*' 2>/dev/null | sort; }
+
+cmd_save() {
+    local force=0
+    [ "${1:-}" = "--force" ] && force=1
+    require_game_closed
+    [ -d "$SAVE" ] || die "save directory missing: $SAVE (after a death Noita removes the run; start a new one or noita-load)."
+    check_flushed "$SAVE"
+    local m; m=$(meta "$SAVE") || die "active save failed validation, nothing saved."
+    local psha wsha; psha=$(sha "$SAVE/player.xml"); wsha=$(sha "$SAVE/world_state.xml")
+
+    mkdir -p "$CKPT"
+    local c
+    while IFS= read -r c; do
+        if [ "$force" = 0 ] && grep -qs "^player_sha=$psha\$" "$c/META" && grep -qs "^world_state_sha=$wsha\$" "$c/META"; then
+            die "no new progress: active save is identical to checkpoint $(basename "$c") (same player.xml and world_state.xml). Nothing saved. If you played since then, you did not Save & Quit."
+        fi
+    done < <(checkpoints)
+
+    local id tmp final
+    id=$(date +%Y%m%d-%H%M%S); final="$CKPT/$id"; tmp="$CKPT/.tmp-$id-$$"
+    [ -e "$final" ] && die "checkpoint $id already exists, try again in a second."
+    mkdir "$tmp"
+    trap 'rm -rf -- "$tmp"' EXIT
+    cp -a --reflink=auto -- "$SAVE" "$tmp/save00"
+    rm -f -- "$tmp"/save00/world/.autosave "$tmp"/save00/world/.autosave_*
+    ( cd "$tmp/save00" && find . -type f -print0 | sort -z | xargs -0 sha256sum > ../MANIFEST.sha256 )
+    # Compare against the live save so a change during the copy is caught.
+    ( cd "$SAVE" && sha256sum --quiet -c "$tmp/MANIFEST.sha256" >/dev/null 2>&1 ) || die "save changed or copy mismatched while checkpointing. Nothing saved."
+    game_running && die "Noita started during the checkpoint. Nothing saved."
+    {
+        echo "id=$id"
+        echo "created=$(date '+%F %T')"
+        echo "player_mtime=$(date -d "@$(stat -c %Y "$SAVE/player.xml")" '+%F %T')"
+        echo "player_sha=$psha"
+        echo "world_state_sha=$wsha"
+        echo "files=$(wc -l < "$tmp/MANIFEST.sha256")"
+        echo "summary=$m"
+    } > "$tmp/META"
+    sync -f "$tmp/META" 2>/dev/null || sync
+    mv -T -- "$tmp" "$final"
+    trap - EXIT
+    verify_manifest "$final" || die "checkpoint $id written but failed re-verification. Do not rely on it."
+    note "SAVED checkpoint $id"
+    note "  $m"
+    note "  player data from $(grep '^player_mtime=' "$final/META" | cut -d= -f2), $(grep '^files=' "$final/META" | cut -d= -f2) files verified"
+    note "  $final"
+}
+
+cmd_load() {
+    require_game_closed
+    [ -d "$NOLLA" ] || die "Noita data directory missing: $NOLLA"
+    local src id
+    if [ -n "${1:-}" ]; then
+        src="$CKPT/$1"
+        [ -d "$src/save00" ] || die "no such checkpoint: $1 (see noita-list)"
+        verify_manifest "$src" || die "checkpoint $1 failed verification against its manifest. Not restored."
+    else
+        local c; src=""
+        while IFS= read -r c; do
+            if verify_manifest "$c"; then src="$c"; else note "skipping $(basename "$c"): failed verification" >&2; fi
+        done < <(checkpoints)
+        [ -n "$src" ] || die "no verified checkpoint found in $CKPT"
+    fi
+    id=$(basename "$src")
+    meta "$src/save00" >/dev/null || die "checkpoint $id failed validation. Not restored."
+
+    local ts stage kept=""
+    ts=$(date +%Y%m%d-%H%M%S); stage="$NOLLA/.save00-restoring-$$"
+    [ -e "$stage" ] && die "stale staging dir exists: $stage"
+    trap 'rm -rf -- "$stage"' EXIT
+    cp -a --reflink=auto -- "$src/save00" "$stage"
+    ( cd "$stage" && sha256sum --quiet -c "$src/MANIFEST.sha256" >/dev/null 2>&1 ) || die "staged copy does not match checkpoint $id. Active save untouched."
+    rm -f -- "$stage"/world/.autosave "$stage"/world/.autosave_*
+
+    if [ -e "$SAVE" ]; then
+        mkdir -p "$CKPT/preserved"
+        kept="$CKPT/preserved/save00-$ts"
+        [ -e "$kept" ] && die "preserve target exists: $kept. Active save untouched."
+        mv -T -- "$SAVE" "$kept" 2>/dev/null || { cp -a -- "$SAVE" "$kept" && rm -rf -- "$SAVE"; } || die "could not preserve the active save. Nothing restored."
+        # Unlocks only ever grow: carry over any gained since the checkpoint.
+        if [ -d "$kept/persistent" ]; then
+            cp -an -- "$kept/persistent/." "$stage/persistent/" 2>/dev/null || true
+        fi
+    fi
+    if ! mv -T -- "$stage" "$SAVE"; then
+        [ -n "$kept" ] && mv -T -- "$kept" "$SAVE"
+        die "could not move the restored save into place. Previous save put back."
+    fi
+    trap - EXIT
+    local bad
+    bad=$( cd "$SAVE" && grep -v ' \./persistent/' "$src/MANIFEST.sha256" | sha256sum --quiet -c - 2>&1 ) || die "restored save does not match checkpoint $id: $bad"
+    [ -e "$SAVE/world/.autosave" ] && die "crash marker present after restore."
+    note "LOADED checkpoint $id"
+    note "  $(grep '^summary=' "$src/META" | cut -d= -f2-)"
+    if [ -n "$kept" ]; then note "  previous active save kept at $kept"; else note "  there was no active save00 to preserve (expected after a death)"; fi
+    note "  Start Noita and choose Continue. If it offers to recover a crashed game, answer No and tell me."
+}
+
+cmd_list() {
+    local c n=0 prev="" active=""
+    [ -f "$SAVE/player.xml" ] && active=$(sha "$SAVE/player.xml")
+    while IFS= read -r c; do
+        n=$((n + 1))
+        local id st psha flags=""
+        id=$(basename "$c")
+        if verify_manifest "$c"; then st="ok     "; else st="CORRUPT"; fi
+        psha=$(grep -s '^player_sha=' "$c/META" | cut -d= -f2)
+        [ -n "$psha" ] && [ "$psha" = "$prev" ] && flags="$flags [same player data as previous]"
+        [ -n "$psha" ] && [ "$psha" = "$active" ] && flags="$flags [= active save]"
+        prev="$psha"
+        printf '%s  %s  %s%s\n' "$id" "$st" "$(grep -s '^summary=' "$c/META" | cut -d= -f2-)" "$flags"
+    done < <(checkpoints)
+    [ "$n" -gt 0 ] || note "no checkpoints in $CKPT"
+    if game_running; then note "active: Noita is RUNNING (on-disk player data is stale until Save & Quit)"
+    elif [ -f "$SAVE/player.xml" ]; then note "active: $(meta "$SAVE" 2>&1 || true)  (player data from $(date -d "@$(stat -c %Y "$SAVE/player.xml")" '+%F %T'))"
+    else note "active: no saved run in save00 (dead or never saved)"; fi
+}
+
+case "$(basename "$0")" in
+    noita-save) cmd_save "$@" ;;
+    noita-load) cmd_load "$@" ;;
+    noita-list) cmd_list "$@" ;;
+    *) case "${1:-}" in
+           save) shift; cmd_save "$@" ;;
+           load) shift; cmd_load "$@" ;;
+           list) shift; cmd_list "$@" ;;
+           *) echo "usage: noita-save [--force] | noita-load [checkpoint-id] | noita-list" >&2; exit 2 ;;
+       esac ;;
+esac
