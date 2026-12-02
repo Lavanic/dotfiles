@@ -10,6 +10,8 @@ fish            # shell
 starship        # prompt
 wezterm         # terminal
 zed             # editor
+neovim          # terminal editor, $EDITOR
+wl-clipboard    # nvim yanks to the system clipboard
 firefox         # browser
 btop            # system monitor
 eza             # ls with icons

@@ -36,6 +36,7 @@ offers it.
 - `starship` names the colors once in `[palettes.otop]`.
 - `zed` has a theme file at `zed/.config/zed/themes/otop.json`.
 - `btop` runs `btop/.config/btop/themes/otop.theme`.
+- `nvim` has a colorscheme at `nvim/.config/nvim/colors/otop.lua`.
 
 To theme a new tool: try its ANSI/terminal-colors mode first; otherwise copy
 hexes from the table.
